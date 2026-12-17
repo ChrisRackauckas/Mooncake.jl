@@ -6,7 +6,41 @@ using AllocCheck, FunctionWrappers, JET, Mooncake, StableRNGs, Test
 using Mooncake.TestUtils: test_rule, test_tangent_interface, test_tangent_splitting
 using FunctionWrappers: FunctionWrapper
 
+mutable struct MutableGain
+    a::Float64
+end
+(g::MutableGain)(x) = g.a * x
+
 @testset "function_wrappers" begin
+    include("forward_storage.jl")
+
+    # `test_rule` rebuilds reverse tangents per call; a prepared cache reuses them.
+    @testset "reverse cache refuses a rebound wrapper" begin
+        FW = FunctionWrapper{Float64,Tuple{Float64}}
+        call_both(w, h, x) = w(x) + h(x)
+        m1, m2, m3 = MutableGain(3.0), MutableGain(7.0), MutableGain(5.0)
+        fw = FW(m1)
+        cache = Mooncake.prepare_gradient_cache(call_both, fw, m3, 2.0)
+        expected = Mooncake.value_and_gradient!!(
+            Mooncake.build_rrule(call_both, fw, m3, 2.0), call_both, fw, m3, 2.0
+        )
+        for w in (fw, FW(m1))
+            r = Mooncake.value_and_gradient!!(cache, call_both, w, m3, 2.0)
+            @test Mooncake.TestUtils.has_equal_data(r, expected)
+        end
+        refused = r"different callable"
+        @test_throws refused Mooncake.value_and_gradient!!(
+            cache, call_both, FW(m2), m2, 2.0
+        )
+        fw.obj[] = m2
+        FunctionWrappers.reinit_wrapper(fw)
+        @test_throws refused Mooncake.value_and_gradient!!(cache, call_both, fw, m2, 2.0)
+        capture(a) = x -> sum(a) * x
+        call(w, x) = w(x)
+        cache = Mooncake.prepare_gradient_cache(call, FW(capture([1.0])), 2.0)
+        w = FW(capture([1.0, 2.0]))
+        @test_throws refused Mooncake.value_and_gradient!!(cache, call, w, 2.0)
+    end
 
     # Tangent interface tests.
     rng = StableRNG(123)
@@ -21,6 +55,12 @@ using FunctionWrappers: FunctionWrapper
         # Check that we can run `to_cr_tangent` on tangents for FunctionWrappers.
         t = Mooncake.zero_tangent(p)
         @test Mooncake.to_cr_tangent(t) === t
+    end
+
+    for mode in (Mooncake.ForwardMode, Mooncake.ReverseMode)
+        Mooncake.TestUtils.run_hand_written_rule_test_cases(
+            StableRNG, Val(:function_wrappers), mode
+        )
     end
 
     # Rule testing.
