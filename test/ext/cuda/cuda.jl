@@ -15,6 +15,39 @@ using Mooncake.TestUtils:
     test_rrule_interface
 using LinearAlgebra, Statistics
 
+# Derivative of a BFloat16 rule against Float32 central differences along the seeds; reverse
+# mode uses random output cotangents to detect permutations in pullbacks.
+function bf16_f32_oracle(rng, mode, f, args...)
+    hi(z, s) = Float32.(Mooncake.primal(z)) .+ s .* Float32.(Mooncake.tangent(z))
+    at(s) = collect(f(map(z -> z isa Mooncake.CoDual ? hi(z, s) : z, args)...))
+    fd = (at(1.0f-2) .- at(-1.0f-2)) ./ 2.0f-2
+    p = map(z -> z isa Mooncake.CoDual ? Mooncake.primal(z) : z, args)
+    y = f(deepcopy(p)...)
+    if mode == Mooncake.ForwardMode
+        slot(z) = Mooncake.zero_lifted(Val(1), z)
+        slot(z::Mooncake.CoDual) = Mooncake.lift(Mooncake.primal(z), Mooncake.tangent(z))
+        out = Mooncake.frule!!(map(slot, (f, args...))...)
+        ad_y, ad = Mooncake.primal(out), Mooncake.tangent(out, 1)
+        return Mooncake.TestUtils.has_equal_data(ad_y, y) &&
+               ad isa Mooncake.tangent_type(typeof(y)) &&
+               isapprox(Float32.(collect(ad)), fd; rtol=1e-2)
+    end
+    ȳ = if y isa Number
+        oftype(y, randn(rng, Float32))
+    else
+        copyto!(similar(y), eltype(y).(randn(rng, Float32, size(y))))
+    end
+    ad_y, (_, x̄...) = Mooncake.value_and_pullback!!(
+        Mooncake.build_rrule(f, p...), ȳ, f, p...
+    )
+    dot32(a, b) = sum(Float32.(collect(a)) .* Float32.(collect(b)))
+    terms = map(
+        (z, g) -> z isa Mooncake.CoDual ? dot32(g, Mooncake.tangent(z)) : 0.0f0, args, x̄
+    )
+    return Mooncake.TestUtils.has_equal_data(ad_y, y) &&
+           isapprox(sum(terms), dot32(ȳ, fd); rtol=1e-2)
+end
+
 # Fit CI's 60-minute CUDA budget; local runs keep width-8 checks.
 const _ci = get(ENV, "CI", "false") == "true"
 test_rule(args...; kw...) = Mooncake.TestUtils.test_rule(args...; skip_chunked=_ci, kw...)
@@ -49,15 +82,12 @@ end
                 @test_throws DimensionMismatch Mooncake.lift(x, CuArray(P[1 1]))
             end
             @testset "$name" for (name, f, args, opts) in [
-                ("sum", sum, (x,), (;)),
                 ("sum dims", x -> sum(x; dims=1), (x,), (; is_primitive=false)),
                 ("matmul", *, (x, copy(x)), (;)),
-                ("matvec", *, (x, CuArray(P[-3, 0] ./ 2)), (;)),
                 ("reshape", reshape, (x, (4,)), (;)),
                 ("view", view, (x, :, 1:1), (; is_primitive=false)),
                 ("getindex", getindex, (x, 1:1, :), (;)),
                 ("copyto!", copyto!, (copy(x), x), (; is_primitive=false)),
-                ("host-to-device copy", unsafe_copyto!, (copy(x), 1, Array(x), 1, 4), (;)),
                 (
                     "vector-index getindex forward",
                     getindex,
@@ -66,6 +96,23 @@ end
                 ),
             ]
                 test_rule(StableRNG(123), f, args...; atol=0.2, rtol=0.4, opts...)
+            end
+            # BFloat16 central differences cannot resolve these derivatives.
+            @testset "$name" for (name, f, args) in [
+                ("sum", sum, (x,)),
+                ("matvec", *, (x, CuArray(P[-3, 0] ./ 2))),
+                ("host-to-device copy", unsafe_copyto!, (copy(x), 1, Array(x), 1, 4)),
+            ]
+                rng = StableRNG(1)
+                seed(a) = copyto!(similar(a), P.(randn(rng, Float32, size(a))))
+                seeded = map(
+                    a -> a isa AbstractArray ? Mooncake.CoDual(a, seed(a)) : a, args
+                )
+                oracle = (mode, f, args...) -> bf16_f32_oracle(rng, mode, f, args...)
+                for mode in (Mooncake.ForwardMode, Mooncake.ReverseMode)
+                    test_rule(StableRNG(123), f, seeded...; mode, oracle)
+                end
+                test_rule(StableRNG(123), f, args...; interface_only=true)
             end
             @testset "$name refuses" for (name, f, opts) in [
                 ("mean", mean, (; msg="IEEE float or complex arrays")),

@@ -859,6 +859,17 @@ function rrule!!(
     return CoDual((ld, s), NoFData()), logabsdet_sym_pb!!
 end
 
+# Forward derivative of `det` at a Float32 `Symmetric` against Float64 central differences.
+function _det_f64_oracle(_, f, s)
+    A, u, dA = Float64.(parent(primal(s))), Symbol(primal(s).uplo), tangent(s).fields.data
+    fd = (det(Symmetric(A + 1e-6dA, u)) - det(Symmetric(A - 1e-6dA, u))) / 2e-6
+    out = frule!!(zero_lifted(Val(1), f), lift(primal(s), tangent(s)))
+    y, dy = primal(out), tangent(out, 1)
+    return TestUtils.has_equal_data(y, f(primal(s))) &&
+           dy isa tangent_type(typeof(y)) &&
+           isapprox(dy, fd; rtol=1e-4)
+end
+
 function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
     rng = rng_ctor(123)
     Ps = [Float64, Float32]
@@ -994,10 +1005,21 @@ function hand_written_rule_test_cases(rng_ctor, ::Val{:lapack})
                 return collect(V * Diagonal(λs) * V')
             end
             Ss = map(A -> Symmetric(A, Symbol(uplo)), As)
-            return vcat(
-                map(S -> (false, :none, nothing, det, S), Ss),
-                map(S -> (false, :none, nothing, logabsdet, S), Ss),
-            )
+            # Float32 central differences cannot resolve these forward derivatives.
+            det_rows = if P == Float32
+                vcat(
+                    map(S -> (false, :none, (; mode=ReverseMode), det, S), Ss),
+                    map(S -> (true, :none, (; mode=ForwardMode), det, S), Ss),
+                    map(Ss) do S
+                        s = CoDual(S, randn_tangent(rng_ctor(1), S))
+                        opts = (; mode=ForwardMode, oracle=_det_f64_oracle)
+                        return (false, :none, opts, det, s)
+                    end,
+                )
+            else
+                map(S -> (false, :none, nothing, det, S), Ss)
+            end
+            return vcat(det_rows, map(S -> (false, :none, nothing, logabsdet, S), Ss))
         end...,
 
         # Singular inputs: logabsdet returns (-Inf, 0.0) without throwing.

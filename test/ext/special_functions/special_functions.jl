@@ -7,6 +7,22 @@ using Mooncake.Nfwd: NDual
 using Mooncake: ForwardMode, ReverseMode, map_prod
 using Mooncake.TestUtils: test_rule
 
+# Forward derivative of Float32 `gamma_inc` against Float64 central differences.
+function gamma_inc_f64_oracle(_, f, a, x, n)
+    p(z) = Float64(Mooncake.primal(z))
+    at(s) = f(p(a) + s * Mooncake.tangent(a), p(x) + s * Mooncake.tangent(x), n)
+    fd = (at(1e-6) .- at(-1e-6)) ./ 2e-6
+    slot(z) = Mooncake.lift(Mooncake.primal(z), Mooncake.tangent(z))
+    zero_slot(z) = Mooncake.zero_lifted(Val(1), z)
+    out = Mooncake.frule!!(zero_slot(f), slot(a), slot(x), zero_slot(n))
+    y, dy = Mooncake.primal(out), Mooncake.tangent(out, 1)
+    return Mooncake.TestUtils.has_equal_data(
+               y, f(Mooncake.primal(a), Mooncake.primal(x), n)
+           ) &&
+           dy isa Mooncake.tangent_type(typeof(y)) &&
+           all(isapprox.(dy, fd; rtol=1e-4))
+end
+
 # On Julia 1.10, a subset of upstream SpecialFunctions scalar primals allocate in ways
 # that are independent of Mooncake's imported rule path. Keep the type-stability checks,
 # but skip the zero-allocation assertion for those known cases only.
@@ -220,8 +236,35 @@ Mooncake.increment!!(x::Float64, y::Float32) = Float64(x + y)
         for T in (Float32, Float64),
             (a, x) in ((0.1, 0.1), (3, 2), (1, 2), (3, 50), (1000, 1000))
 
+            # Float32 central differences cannot resolve the forward derivative at 1000.
+            pin = T === Float32 && a == 1000
+            pin && test_rule(
+                StableRNG(123),
+                gamma_inc,
+                Mooncake.CoDual(T(a), T(0.6)),
+                Mooncake.CoDual(T(x), T(0.8)),
+                0;
+                mode=ForwardMode,
+                oracle=gamma_inc_f64_oracle,
+            )
+            pin && test_rule(
+                StableRNG(123),
+                gamma_inc,
+                T(a),
+                T(x),
+                0;
+                interface_only=true,
+                perf_flag=:stability_and_allocs,
+                mode=ForwardMode,
+            )
             test_rule(
-                StableRNG(123), gamma_inc, T(a), T(x), 0; perf_flag=:stability_and_allocs
+                StableRNG(123),
+                gamma_inc,
+                T(a),
+                T(x),
+                0;
+                perf_flag=:stability_and_allocs,
+                mode=pin ? ReverseMode : nothing,
             )
         end
         test_rule(StableRNG(123), gamma_inc, 3.0, 2.0; is_primitive=false)
